@@ -1,0 +1,1 @@
+{"type": "op", "rev": 0, "op": {"op": "publish", "name": "active-stale", "version": "1.0.0", "dependencies": [], "sha256": "1111111111111111111111111111111111111111111111111111111111111111", "size": 1}}

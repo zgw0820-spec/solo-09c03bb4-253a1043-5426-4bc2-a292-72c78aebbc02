@@ -1,0 +1,2 @@
+{"fmt": "artrepo-index/1", "type": "op", "rev": 0, "op": {"op": "publish", "name": "stale", "version": "0.1.0", "dependencies": [], "sha256": "0000000000000000000000000000000000000000000000000000000000000000", "size": 1}}
+{"fmt": "artrepo-index/1", "type": "op", "rev": 0, "op": {"op": "withdraw", "name": "stale", "version": "0.1.0"}}

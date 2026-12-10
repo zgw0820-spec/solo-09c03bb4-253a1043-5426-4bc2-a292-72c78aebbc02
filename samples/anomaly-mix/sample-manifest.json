@@ -1,0 +1,49 @@
+{
+  "expected_accepted": [
+    "base@1.0.0",
+    "util@1.0.0",
+    "app@1.0.0",
+    "tool@2.0.0"
+  ],
+  "expected_closure": {
+    "app@1.0.0": [
+      "base@1.0.0",
+      "util@1.0.0",
+      "app@1.0.0"
+    ]
+  },
+  "expected_rejected": [
+    {
+      "reason": "package_checksum_failed",
+      "rev": 5,
+      "txid": "tx-broken-5"
+    },
+    {
+      "reason": "DEPENDENCY_CLOSURE_VIOLATION",
+      "rev": 6,
+      "txid": "tx-downstream-6"
+    }
+  ],
+  "expected_revision": 4,
+  "generator": "artrepo.fixtures.build_anomaly_sample",
+  "kept_blobs": [
+    "76a17011901ca057d02bd07452b7ea4ce10f3f6a31483ab73049c83934203196",
+    "eea72670e67ff7288b14207dd589480b93d86cedc65feb1fb27439fbd40c5ec6",
+    "28332e10e9d5895f5b6aa016586447904c25bc49ed268902cd9193578eb654f8",
+    "39277b4cfdec4ba4fe796bd36b387d7f90a102603d4de5f7c63221cf0bf7ee22"
+  ],
+  "removed_blob_shas": [
+    "f9d721dceeb107e01ef5df42366792d3babb142c6143e310b02c1ab7d2304c3b",
+    "07eddea6a68c66fbd34ca72f7eca97e8d8495422890adc0cd368855e9a05f292",
+    "bc6c048ea98a4281eb3c102818b2abfc88d68244659bdb61f627b24e3b5d69e5",
+    "53a5c280ae2be10c82153ffd220dbdd2a0098a499a6ba489fc0f1aa31aecfb29"
+  ],
+  "removed_residuals": [
+    "index/seg-000009.idx.tmp",
+    "index/compact-000003.tmp",
+    "packages/tmp/stage-leftover-0001.part"
+  ],
+  "root": "/workspace/samples/anomaly-mix",
+  "sample": "anomaly-mix",
+  "wal_bytes": 3917
+}
