@@ -16,6 +16,7 @@ from .model import (
     Coord,
     NotFound,
     PackageRecord,
+    TxIdConflict,
     parse_publish_with_body,
     parse_withdraw_item,
     transitive_closure,
@@ -71,6 +72,9 @@ class Engine:
         self.snap_store = SnapshotStore(self.paths)
         self.snapshots: dict[str, Snapshot] = {}
         self.tx_envelopes: dict[str, dict[str, Any]] = {}
+        # Ordered adopted-transaction ledger entries ({rev, txid, fp, env}).
+        # The compaction base persists the full ledger; recovery rebuilds it.
+        self.tx_ledger: list[dict[str, Any]] = []
         self._wal_seq = 1
         self._tx_count = 0
 
@@ -82,11 +86,33 @@ class Engine:
         self.state: RepoState = result.state
         self._wal_seq = result.report.next_wal_seq
         self._tx_count = result.report.tx_count
-        for env in result.envelopes:
-            txid = env.get("txid")
-            if txid:
-                self.tx_envelopes[str(txid)] = env
+        self.tx_ledger = list(getattr(result, "committed", []))
+        self._rebuild_tx_indexes()
         self._reload_snapshots()
+
+    def _rebuild_tx_indexes(self) -> None:
+        """Rebuild tx_id -> revision/fingerprint/envelope maps from the ledger.
+
+        Recovery's committed stream covers both checkpointed base ledger
+        entries and freshly replayed WAL frames, so idempotent replay and the
+        same-txid/different-content 409 check survive compaction + restart.
+        """
+        self.tx_envelopes = {}
+        self.state.txids = {}
+        self.state.tx_fingerprints = {}
+        for entry in self.tx_ledger:
+            txid = str(entry.get("txid") or "")
+            env = entry.get("env") if isinstance(entry.get("env"), dict) else {}
+            if not txid:
+                continue
+            self.tx_envelopes[txid] = env
+            try:
+                self.state.txids[txid] = int(entry.get("rev", self.state.rev))
+            except (TypeError, ValueError):
+                self.state.txids[txid] = self.state.rev
+            fp = entry.get("fp") or env.get("fp") or ""
+            if fp:
+                self.state.tx_fingerprints[txid] = str(fp)
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -185,15 +211,18 @@ class Engine:
         fp = fingerprint_request(records, withdraws)
 
         with self._lock:
-            # Idempotent retry with a client-supplied tx_id.
+            # Idempotent retry with a client-supplied tx_id.  The tx map is
+            # rebuilt from the compaction ledger + WAL by recovery, so this
+            # branch also works after compaction, restart and recovery.
             if tx_id in self.state.txids:
                 old_rev = self.state.txids[tx_id]
                 old_fp = self.state.tx_fingerprints.get(tx_id)
                 if old_fp is not None and old_fp != fp:
-                    raise ArtRepoError(
+                    raise TxIdConflict(
                         f"tx_id {tx_id!r} was already used with different content",
-                        code="TXID_CONFLICT", status=409,
-                        details={"tx_id": tx_id, "committed_revision": old_rev},
+                        {"tx_id": tx_id, "committed_revision": old_rev,
+                         "expected_fingerprint": old_fp,
+                         "submitted_fingerprint": fp},
                     )
                 return self._idempotent_response(tx_id, old_rev)
 
@@ -201,6 +230,24 @@ class Engine:
             # raises before any disk mutation and before the revision advances.
             plan = self.state.plan(records, withdraws, txid=tx_id, fingerprint=fp)
             rev = self.state.rev + 1
+
+            # The exact receipt fields are embedded in the commit frame so a
+            # later idempotent replay (even after WAL checkpoint + GC of the
+            # published bytes) can reproduce the original 201 payload as 200.
+            receipt_publishes = [
+                {"name": r.name, "version": r.version, "sha256": r.sha256,
+                 "size": r.size, "dependencies": [d.as_dict() for d in r.deps]}
+                for r in plan.publishes
+            ]
+            receipt_withdraws = [
+                {"name": c[0], "version": c[1]} for c in plan.withdraws
+            ]
+            receipt_package_count = len(plan.candidate)
+            receipt = {
+                "publishes": receipt_publishes,
+                "withdraws": receipt_withdraws,
+                "package_count": receipt_package_count,
+            }
 
             # 1) Persist package bodies (staging -> content-addressed rename + fsync).
             for rec, body in parsed:
@@ -214,11 +261,15 @@ class Engine:
             # 2) Append the single commit frame to the WAL and fsync it.
             ops = ops_from_plan(plan)
             env = make_envelope(
-                txid=tx_id, rev=rev, ops=ops, ts=time.time(), fingerprint=fp
+                txid=tx_id, rev=rev, ops=ops, ts=time.time(), fingerprint=fp,
+                extra={"rcpt": receipt},
             )
             append_envelope(self.paths.wal_file, self._wal_seq, env)
             self._wal_seq += 1
             self.tx_envelopes[tx_id] = env
+            self.tx_ledger.append(
+                {"rev": rev, "txid": tx_id, "fp": fp, "env": env}
+            )
 
             # 3) Append immutable index records, then apply to memory state.
             self.index.append_ops(rev, tx_id, ops)
@@ -234,19 +285,28 @@ class Engine:
                 "idempotent": False,
                 "txid": tx_id,
                 "revision": rev,
-                "publishes": [
-                    {"name": r.name, "version": r.version, "sha256": r.sha256,
-                     "size": r.size, "dependencies": [d.as_dict() for d in r.deps]}
-                    for r in plan.publishes
-                ],
-                "withdraws": [
-                    {"name": c[0], "version": c[1]} for c in plan.withdraws
-                ],
-                "package_count": len(self.state.active()),
+                "publishes": receipt_publishes,
+                "withdraws": receipt_withdraws,
+                "package_count": receipt_package_count,
             }
 
     def _idempotent_response(self, tx_id: str, rev: int) -> dict[str, Any]:
         env = self.tx_envelopes.get(tx_id)
+        if env is not None:
+            rcpt = env.get("rcpt")
+            if isinstance(rcpt, dict):
+                # Reproduce the original commit receipt verbatim; only the
+                # idempotent flag/status change on replay.
+                return {
+                    "ok": True,
+                    "idempotent": True,
+                    "txid": tx_id,
+                    "revision": rev,
+                    "publishes": rcpt.get("publishes", []),
+                    "withdraws": rcpt.get("withdraws", []),
+                    "package_count": rcpt.get(
+                        "package_count", len(self.state.active())),
+                }
         pubs: list[dict[str, Any]] = []
         wds: list[dict[str, Any]] = []
         if env:
@@ -342,7 +402,10 @@ class Engine:
             records = self.state.active_records()
             wal_before = (self.paths.wal_file.stat().st_size
                           if self.paths.wal_file.exists() else 0)
-            index_report = self.index.compact(records, rev)
+            # The base checkpoint carries the full adopted-tx ledger so the
+            # idempotency map and original receipts survive WAL truncation.
+            index_report = self.index.compact(
+                records, rev, ledger=list(self.tx_ledger))
 
             # Checkpoint the WAL: the new immutable base segment durably
             # materialises revision `rev`, and the lock serialises all commits,
@@ -376,9 +439,8 @@ class Engine:
             self.state = result.state
             self._wal_seq = result.report.next_wal_seq
             self._tx_count = result.report.tx_count
-            self.tx_envelopes = {
-                str(e["txid"]): e for e in result.envelopes if e.get("txid")
-            }
+            self.tx_ledger = list(getattr(result, "committed", []))
+            self._rebuild_tx_indexes()
             self._reload_snapshots()
             return result.report.to_dict()
 

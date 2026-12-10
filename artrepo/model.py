@@ -25,10 +25,23 @@ class ArtRepoError(Exception):
     code = "INTERNAL_ERROR"
     status = 500
 
-    def __init__(self, message: str, details: dict[str, Any] | None = None):
+    def __init__(
+        self,
+        message: str,
+        details: dict[str, Any] | None = None,
+        *,
+        code: str | None = None,
+        status: int | None = None,
+    ):
         super().__init__(message)
         self.message = message
         self.details = details or {}
+        # Allow call sites to keep using the concise ``ArtRepoError(msg, code=...,
+        # status=...)`` form; subclass defaults remain when overrides are absent.
+        if code is not None:
+            self.code = code
+        if status is not None:
+            self.status = status
 
     def to_dict(self) -> dict[str, Any]:
         out = {"code": self.code, "message": self.message}
@@ -56,6 +69,13 @@ class NotFound(ArtRepoError):
 
 class Conflict(ArtRepoError):
     code = "CONFLICT"
+    status = 409
+
+
+class TxIdConflict(Conflict):
+    """A client-supplied tx_id was already adopted with different content."""
+
+    code = "TXID_CONFLICT"
     status = 409
 
 

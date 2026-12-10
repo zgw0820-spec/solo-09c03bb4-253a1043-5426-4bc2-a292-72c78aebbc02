@@ -12,20 +12,23 @@
 | 需求 | 实现 |
 | --- | --- |
 | 写前日志（WAL） | `wal/wal.log`：每事务一帧的二进制帧（magic + 长度 + 序号 + JSON 信封 + CRC32），包体先落盘并 fsync，随后 WAL 帧单次追加并 fsync 作为提交点（`artrepo/wal.py`） |
-| 不可变索引段 | `index/active.idx`（追加 JSONL）、滚动封存的 `index/seg-NNNNNN.idx`、压实产物 `index/seg-base-<rev>-<nonce>.idx`；段只追加/原子替换，压实后旧段删除（`artrepo/storage.py`） |
+| 不可变索引段 | `index/active.idx`（追加 JSONL）、滚动封存的 `index/seg-NNNNNN.idx`、压实产物 `index/seg-base-<rev>-<nonce>.idx`；base 段除 `base-meta`/`package` 行外还携带全量 `type:"tx"` 幂等账本（tx_id→rev/fp/原始回执 envelope）；段只追加/原子替换，压实后旧段删除（`artrepo/storage.py`） |
 | 包文件目录 | `packages/<sha256 前2位>/<sha256>` 内容寻址；`packages/tmp/` 暂存后原子 rename（`PackageStore`） |
 | 不用外部数据库 | 全部状态在本地文件 + 内存物化；`fcntl.flock` 保证单进程/单 CLI 互斥 |
 | 单事务批量发布或撤回 | `POST /api/v1/transactions`，一个请求含 `publishes[]` 与 `withdraws[]`，全局写锁串行化 |
 | 发布项含包名/版本/精确依赖列表/包正文 | `name`、`version`、`dependencies:[{name,version}]`（精确坐标，无版本范围）、`body_base64`；服务端计算并校验 SHA-256 |
 | 提交后所有有效包依赖都在有效集合内 | 提交前对“批次后的有效集合”做完整闭包校验；恢复重放时执行同一校验器 |
 | 缺依赖 / 撤回仍被依赖的包 → 整批拒绝、不升版次 | 任一违例返回 `422 DEPENDENCY_CLOSURE_VIOLATION`（含 missing/required_by），不写任何帧、`revision` 不变 |
+| tx_id 幂等与冲突 | 相同 `tx_id` 原样重放返回**原回执**（`idempotent:true` 与原 revision/publishes/withdraws/package_count），不升版、不重写包体；同 `tx_id` 内容指纹不同返回 `409 TXID_CONFLICT` 且仓态不变。幂等账本随压实 base 持久化，压实 checkpoint、撤回 GC、重启与恢复后仍成立 |
+| 坏基线段回退 | 每个 `seg-base-*.idx` 经结构/计数/闭包/blob 校验（新账本还须重放还原包目录）；坏段清除并回退最新完好基线段续放 WAL，无完好基线段则重放可用日志；GC 不误删回退目录与有效快照钉住的完好包 |
+| 异常快照清理 | 清单损坏/缺 manifest/版次超出恢复结果/与该版已提交目录不符/闭包不闭合/含坏包的快照被清除，其独占坏 blob 回收；完好历史快照及其旧包保留 |
 | 构建机创建当前版次只读快照 | `POST /api/v1/snapshots` 生成 `snap-<rev>-<nonce>`，落盘自包含 `manifest.json`（该版次全部有效包与校验和） |
 | 解析完整传递依赖并下载正文 | `GET /api/v1/snapshots/{id}/resolve?name=&version=` 返回依赖优先序闭包；`.../packages/<name>/<version>/body` 下载字节 |
 | 快照打开期间并发发布/撤回/压实照常，快照仍读原版次 | 快照清单自包含；GC 引用集 = 当前有效包 ∪ 所有打开快照清单中的 SHA；多线程 HTTP + `RLock`，压测中 40 个并发事务与 24 次压实并行，快照 25 轮读取零违例 |
 | 旧快照关闭后再压实，清掉已撤回无引用旧记录与孤儿包 | `DELETE /snapshots/{id}` 释放钉；`POST /admin/compact` 重写只含当前目录的 base 段、checkpoint WAL、按引用集 GC 删 blob；验收断言文件物理消失 |
 | 异常样本：交错未提交/乱序/半写截断帧/残缺包/压实临时段 | `python -m artrepo.cli fixtures --out samples/anomaly-mix` 生成确定性样本（见 §6） |
-| 恢复只保留提交完整且包校验通过的事务并清残件 | 魔数锚定扫描+重同步；CRC/截断/坏帧丢弃；未提交帧忽略；逐事务校验 blob 大小与 SHA-256；语义闭包重放；只重写接受的帧 |
-| 重复恢复后版次/快照读数/包字节一致 | 规范编码 + 确定性排序；同一根目录连续恢复两次的状态指纹（state+WAL+索引+全部 blob 哈希）完全相同（验收 Phase A） |
+| 恢复只保留提交完整且包校验通过的事务并清残件 | 魔数锚定扫描+重同步；CRC/截断/坏帧丢弃；未提交帧忽略；逐事务校验 blob 大小与 SHA-256；语义闭包重放；只重写接受的帧；被剔除事务不进账本、不记已提交；原始混乱 WAL 隔离到 `wal/quarantine/` |
+| 重复恢复后版次/目录/快照/幂等回执/包字节一致 | 规范编码 + 确定性排序；同一根目录连续恢复两次（乃至三次）的状态指纹（state+WAL+索引+全部快照清单+全部 blob 哈希）完全相同，次轮 `anomalies_found=false`（验收 Phase A 与 `tests/test_hardening.py`） |
 | Docker Compose 启动 | `Dockerfile`（python:3.11-slim，无 pip 依赖）+ `docker-compose.yml`（命名卷、健康检查、端口可覆盖） |
 
 ---
@@ -40,7 +43,7 @@
 ├── index/
 │   ├── active.idx                  # 当前追加中的 JSONL 索引段
 │   ├── seg-000001.idx             # 封存的不可变事件段（恢复重建或滚动产生）
-│   ├── seg-base-000027-3f012983.idx  # 压实后的不可变 base 段（当前目录物化）
+│   ├── seg-base-000027-3f012983.idx  # 压实后的不可变 base 段（当前目录 + tx 幂等账本）
 │   └── *.tmp                       # 压实/重建临时段（恢复时清除）
 ├── packages/
 │   ├── aa/<64位sha256>             # 内容寻址包正文（不可变）
@@ -87,13 +90,27 @@ MAGIC(8) = b"ARTWAL01" | total(u32) | seq(u64) | plen(u32) | payload(JSON) | CRC
 
 ### 恢复协议（base + WAL）
 
-- 有有效 `seg-base-*.idx` 时以最新 base 的目录为起点，只重放 `rev > base_rev` 的 WAL 帧
-  （覆盖“base 已落盘、WAL 尚未截断”崩溃窗口的重复帧）。
-- 无 base（异常样本场景）时从空状态按 `(rev, offset)` 确定性排序重放全部提交帧。
+- **基线段严格校验与回退**：枚举全部 `index/seg-base-*.idx`，逐段校验 JSONL 结构、
+  `base-meta.rev/package_count`、每条 `package` 记录、目录依赖闭包，以及每个引用 blob 的
+  存在性/大小/SHA-256；新格式 base 中的 `type:"tx"` 账本还会被元数据重放，其最终目录必须与
+  `package` 行完全一致。任一不过的基线段判定为坏段并**删除**（写入报告
+  `invalid_base_segments`）；随后锚定 `(rev, mtime)` 最新的**完好** base，只重放
+  `rev > base_rev` 的 WAL 帧（覆盖“base 已落盘、WAL 尚未截断”崩溃窗口的重复帧）。
+  没有完好 base 时进入 wal-only，从空状态按 `(rev, offset)` 确定性排序重放全部可用帧。
+  新基线段经临时文件 + 原子 rename 就绪前，旧 base + WAL 路径始终保留可用。
+- 新格式 base 的 `type:"tx"` 账本持久化每个已采纳事务的 `rev/txid/fp/env`（env 内含原始
+  回执 `rcpt`），因此压实 checkpoint 清空 WAL、撤回代数被 GC 后，重启/恢复仍能按 `tx_id`
+  返回原幂等回执；恢复剔除（校验/闭包失败）的事务不进入账本。
 - 每帧先校验全部包 blob，再走与提交相同的 `state.plan` 闭包校验；任一不过则该事务
-  丢弃并记录原因，不进入规范 WAL。
-- 恢复后 WAL 重写为仅含接受帧的规范字节（排序键 JSON + 顺序 seq），索引确定性重建，
-  临时段/暂存/无引用 blob 清除，原始混乱 WAL 隔离到 `wal/quarantine/`。
+  丢弃并记录原因，不进入规范 WAL 与已提交账本。
+- **快照对账与清理**：每个快照清单校验 JSON 结构、`revision <= 恢复结果 rev`、包记录合法、
+  清单内闭包闭合、全部 blob 校验通过，并在历史目录可重建时与该 revision 的已提交目录逐坐标
+  比对。损坏 / 越界 / 目录不符 / 含坏包 / 无 manifest 的快照目录被清除（报告
+  `invalid_snapshots`），其 SHA 不进入 GC 引用集；完好历史快照及其钉住的旧包保留。
+- 恢复后 WAL 重写为仅含接受帧的规范字节（排序键 JSON + 顺序 seq），索引确定性重建或仅保留
+  选中的 base，临时段/暂存/无引用 blob 清除，原始混乱 WAL 隔离到 `wal/quarantine/`。
+- 同一目录连跑两次恢复：次轮无帧异常、无拒绝、无坏 base/快照、无文件删除，且
+  `state.json`/`wal.log`/base/快照清单/全部 blob 的指纹与首轮修复后一致。
 
 ---
 
@@ -130,7 +147,7 @@ python3 -m artrepo.cli recover --data-dir ./samples/anomaly-mix --json
 ### 测试与验收
 
 ```bash
-bash scripts/check.sh                 # 12 个 unittest + 93 项端到端验收
+bash scripts/check.sh                 # 19 个 unittest + 93 项端到端验收
 python3 -m unittest discover -s tests # 仅单元测试
 python3 scripts/acceptance.py         # 仅端到端（自动起真实 HTTP 子进程）
 ```
@@ -309,7 +326,9 @@ artrepo/
 scripts/
   acceptance.py  # 91 项端到端验收（恢复重复一致性 + 真实 HTTP 并发/隔离/GC/重启）
   check.sh       # 单元测试 + 验收一键执行
-tests/          # 12 个 unittest（WAL 扫描、状态规划、恢复、引擎生命周期/并发）
+tests/          # 19 个 unittest（WAL 扫描、状态规划、恢复、引擎生命周期/并发、
+                #   test_hardening.py：tx_id 409/幂等跨压实恢复、坏 base 回退、
+                #   异常快照清理与双恢复不动点）
 samples/
   anomaly-mix/  # 随仓的 pristine 异常样本（用 CLI 可重新生成）
 Dockerfile  docker-compose.yml  .dockerignore  .gitignore
@@ -317,14 +336,23 @@ Dockerfile  docker-compose.yml  .dockerignore  .gitignore
 
 ## 7. 验证记录
 
-- `python3 -m unittest discover -s tests`：**12 tests OK**。
+- `python3 -m unittest discover -s tests`：**19 tests OK**（原 12 个 +
+  `tests/test_hardening.py` 7 个压实检查点/恢复链路加固用例）。
 - `python3 scripts/acceptance.py`：**93 checks, 0 failures**，连续多次运行稳定；
   覆盖 Phase A 恢复可重复性与 Phase B 真实子进程 HTTP 全流程（含 4 线程 × 10 事务并发、
   独立压实线程 20+ 次并行压实、快照隔离、钉感知 GC、关闭后回收、重启持久化、在线恢复、
   当前版次 resolve 与 HEAD/路径式路由）。
-- 容器入口 `python -m artrepo.cli serve` 在本机以环境变量方式验证健康检查与全 API 流程；
-  本环境无 Docker 守护进程，未实际执行 `docker compose build`，但 Dockerfile 不依赖任何
-  第三方包，Compose 文件仅使用标准语法。
+- 额外按本次修复契约编写的端到端演练（`/tmp` 下临时脚本，未入库）全部通过：同 tx_id
+  异内容经真实 HTTP 返回 `409 TXID_CONFLICT` 且仓态不变；原样重试在“发布→快照→撤回切版→
+  压实→关快照回收→重启→两次恢复”后仍返回 200 原回执（revision/publishes/withdraws/
+  package_count 逐字段一致）、不升版、不恢复已撤包；截断/未闭合/坏 blob 三类坏 base 均被
+  清除并回退最新完好 base 续放日志，完好 blob 不被误删；四类异常快照被清除而完好历史快照
+  及其旧包保留；同一目录三次恢复指纹一致、次轮零异常；随仓 `samples/anomaly-mix` 副本经
+  CLI 三次恢复结果与预期一致。
+- 容器入口 `python -m artrepo.cli serve` 即验收脚本使用的同一命令，已在本机以子进程方式
+  验证健康检查与全 API 流程（含重启/压实/恢复）；本环境无 Docker 守护进程与 docker CLI，
+  未实际执行 `docker compose build`，但 Dockerfile 不依赖任何第三方包、仅 `COPY artrepo`，
+  Compose 文件仅使用标准语法，加固代码同样仅用 Python 标准库。
 
 ## 8. 运维备注
 

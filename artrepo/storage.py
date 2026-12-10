@@ -308,23 +308,37 @@ class IndexLog:
         rev: int,
         *,
         nonce: str | None = None,
+        ledger: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Merge the index into one immutable base segment of the current catalog.
 
         All previous event segments, the active segment and older base segments
-        are removed.  The WAL remains the durable transaction history; snapshots
-        are self-contained manifests so index reclamation cannot break reads.
+        are removed.  The WAL remains the durable transaction history until the
+        caller checkpoints it; snapshots are self-contained manifests so index
+        reclamation cannot break reads.
+
+        When ``ledger`` is supplied (ordered adopted transactions, each with at
+        least ``rev``/``txid``/``env``), the base also materialises the full
+        idempotency ledger.  That ledger is what lets a restart/recovery answer a
+        verbatim ``tx_id`` replay with the original receipt after the WAL has been
+        checkpointed and withdrawn generations have been garbage-collected.
         """
         nonce = nonce or secrets.token_hex(4)
         name = f"seg-base-{rev:06d}-{nonce}.idx"
         target = self.paths.index_dir / name
         body: list[dict[str, Any]] = [
             {"fmt": INDEX_FORMAT, "type": "base-meta", "rev": rev,
-             "created_at": _utc_now(), "package_count": len(records)}
+             "created_at": _utc_now(), "package_count": len(records),
+             "tx_count": len(ledger or [])}
         ]
         for rec in sorted(records, key=lambda r: r.coord):
             body.append({"fmt": INDEX_FORMAT, "type": "package",
                          "rev": rev, "record": rec.to_dict()})
+        for entry in ledger or []:
+            line = {"fmt": INDEX_FORMAT, "type": "tx",
+                    "rev": entry.get("rev"), "txid": entry.get("txid"),
+                    "fp": entry.get("fp", ""), "env": entry.get("env", {})}
+            body.append(line)
         data = b"".join(_jsonl_line(r) for r in body)
         tmp = self.paths.index_dir / f"compact-{nonce}.tmp"
         fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
@@ -506,6 +520,21 @@ def garbage_collect(
     }
 
 
+def _is_temp_residual(name: str) -> bool:
+    """Recognise every atomic-write / compaction / staging leftover naming."""
+    if name.endswith(".tmp"):
+        return True
+    if ".tmp-" in name:  # atomic_write_bytes tmp names: ``<prefix>.tmp-<hex>``
+        return True
+    if name.startswith(".segment-"):  # write_event_segment atomic temp
+        return True
+    if name.startswith("wal.log.rebuild-") or name.startswith("wal.checkpoint-"):
+        return True
+    if name.startswith("stage-") and name.endswith(".part"):
+        return True
+    return False
+
+
 def clean_temp_files(paths: RepoPaths) -> list[str]:
     """Remove *.tmp / hidden atomic-write leftovers across the repo (recovery)."""
     removed: list[str] = []
@@ -516,9 +545,7 @@ def clean_temp_files(paths: RepoPaths) -> list[str]:
             continue
         for p in base.rglob("*"):
             try:
-                name = p.name
-                is_tmp = name.endswith(".tmp") or ".tmp-" in name or name.startswith(".") and name.endswith(".tmp")
-                if p.is_file() and (name.endswith(".tmp") or ".tmp-" in name):
+                if p.is_file() and _is_temp_residual(p.name):
                     p.unlink()
                     removed.append(str(p.relative_to(paths.root)))
             except FileNotFoundError:
